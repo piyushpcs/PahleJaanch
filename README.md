@@ -3,8 +3,14 @@
 *"Check first, install later."*
 
 A free public tool that lets anyone check whether an APK is safe *before*
-installing it. Static analysis of permissions + signing, plus an optional
-VirusTotal hash lookup.
+installing it. Static analysis of permissions + signing, plus a VirusTotal
+hash lookup — with results cached so repeat checks are instant and don't
+burn API quota.
+
+**Live now:**
+- App: [pahle-jaanch.vercel.app](https://pahle-jaanch.vercel.app)
+- API: `https://pahlejaanch.onrender.com` (backend only — not meant to be
+  opened directly, the app calls it automatically)
 
 **This does not install or run the APK.** It only inspects the manifest and
 checks the file's hash against known malware databases — completely safe to
@@ -12,71 +18,121 @@ run on suspicious files.
 
 ## How it works
 
-1. `backend/analyzer.py` — parses the APK with `androguard`, extracts
+1. **`backend/analyzer.py`** — parses the APK with `androguard`, extracts
    permissions and signing info, flags dangerous permissions and dangerous
    permission *combinations* (e.g. Accessibility Service + Overlay access,
    which is the pattern behind "phone clicks things by itself" malware).
-2. `backend/main.py` — FastAPI server. Accepts an upload, runs the analyzer,
-   optionally checks the file's SHA-256 against VirusTotal (free tier),
-   returns a JSON report.
-3. `frontend/index.html` — plain HTML/CSS/JS upload UI, no build step. Calls
-   the backend and renders the report.
+2. **`backend/main.py`** — FastAPI server. Accepts an upload, hashes it,
+   checks an on-disk cache first, and if the hash isn't cached: runs the
+   analyzer and queries VirusTotal (free tier) for that hash. Any VirusTotal
+   detection — even a single engine — is surfaced as an explicit finding and
+   bumps the verdict to at least "Caution," so it's never buried in the
+   metadata. Results are cached by SHA-256 for a week.
+3. **`frontend/index.html`** — plain HTML/CSS/JS upload UI, no build step.
+   Calls the backend, aborts and shows a clear error if the request takes
+   longer than 45 seconds (rather than hanging forever), and renders the
+   report.
 
-## Deploy for free — step by step
+## Project structure
 
-### 1. Push this to GitHub
 ```
-cd pahlejaanch
-git init
-git add .
-git commit -m "PahleJaanch — APK safety checker"
-gh repo create pahlejaanch --public --source=. --push
-# or create the repo on github.com and git push manually
+pahlejaanch/
+├── backend/
+│   ├── analyzer.py       # APK static analysis (permissions, signing, hash)
+│   ├── main.py            # FastAPI app: /analyze and /health endpoints
+│   ├── requirements.txt
+│   ├── .env.example       # template — copy to .env and fill in your key
+│   └── cache.json          # auto-created; gitignored, holds cached results
+├── frontend/
+│   └── index.html          # the whole frontend, no build step
+├── .gitignore
+└── README.md
 ```
 
-### 2. Deploy the backend on Render (free tier)
-1. Go to [render.com](https://render.com) → New → Web Service
-2. Connect your GitHub repo, set **root directory** to `backend`
-3. Build command: `pip install -r requirements.txt`
-4. Start command: `uvicorn main:app --host 0.0.0.0 --port $PORT`
-5. Instance type: **Free**
-6. (Optional but recommended) Add environment variable `VT_API_KEY` — get a
-   free key at [virustotal.com/gui/join-us](https://www.virustotal.com/gui/join-us)
-   (500 lookups/day free, more than enough for a low-traffic tool)
-7. Deploy. Note the URL Render gives you, e.g. `https://pahlejaanch.onrender.com`
+## Running it locally
 
-   Note: Render's free tier sleeps after 15 min idle and takes ~30-60s to
-   wake on the next request. Fine for a low-traffic public tool; upgrade
-   later ($7/mo) only if it takes off.
+```
+cd backend
+python3 -m venv venv
+source venv/bin/activate        # Windows: venv\Scripts\activate
+pip install -r requirements.txt
+cp .env.example .env            # then edit .env and add your VT_API_KEY
+uvicorn main:app --reload --port 8000
+```
 
-### 3. Deploy the frontend on Vercel/Netlify (free tier)
-Before deploying, point the frontend at your backend URL. Open
-`frontend/index.html` and add this line right before the closing `</head>` tag
-(or just before the `<script>` block):
+Then open `frontend/index.html` directly in a browser (double-click it, no
+server needed). It talks to `http://localhost:8000` by default when opened
+this way.
+
+**Notes if you hit setup issues:**
+- Use Python 3.9–3.12. Very new Python versions (3.13+) may not yet have
+  compatible wheels for `androguard` and its dependencies.
+- If `uvicorn` fails with "Address already in use," something is already
+  running on that port — find and stop it with `lsof -ti:8000 | xargs kill -9`
+  (Mac/Linux) before retrying.
+- Get a free VirusTotal key at
+  [virustotal.com/gui/join-us](https://www.virustotal.com/gui/join-us)
+  (500 lookups/day, 4/min — plenty for this tool). Without a key, the app
+  still works, just without the VirusTotal check.
+
+## Environment variables
+
+| Variable | Required | Where it's set |
+|---|---|---|
+| `VT_API_KEY` | Optional (recommended) | Locally: `backend/.env` (gitignored, never commit it). In production: your host's environment variable settings (e.g. Render's dashboard) — never a committed file. |
+
+`backend/.env.example` is committed as a template so anyone cloning the repo
+knows what to set, without ever exposing a real key.
+
+## How it's deployed (free tier, for reference / redeploying)
+
+**Backend — Render**
+1. New → Web Service → connect this repo
+2. Root Directory: `backend`
+3. Build Command: `pip install -r requirements.txt`
+4. Start Command: `uvicorn main:app --host 0.0.0.0 --port $PORT`
+5. Instance Type: Free
+6. Environment Variables → add `VT_API_KEY`
+
+Render's free tier sleeps after ~15 min idle; the first request after that
+takes 30-60s to wake up. Fine for a low-traffic public tool.
+
+**Frontend — Vercel**
+1. Add New → Project → import this repo
+2. Framework Preset: Other (it's plain HTML, no framework)
+3. Root Directory: `frontend`
+4. Deploy — no build command needed
+
+The frontend's backend URL is hardcoded in `frontend/index.html`:
 ```html
 <script>window.PAHLEJAANCH_API = "https://pahlejaanch.onrender.com";</script>
 ```
-
-Then:
-1. Go to [vercel.com](https://vercel.com) or [netlify.com](https://netlify.com)
-2. New Project → import the same GitHub repo → set root directory to `frontend`
-3. No build command needed (it's static HTML) — deploy
-4. You'll get a free `.vercel.app` / `.netlify.app` URL. That's your public site.
-
-### 4. Test it end-to-end
-Once both are deployed, upload a real APK on your live site and confirm the
-report renders. If you don't have a VT_API_KEY set, the VirusTotal row will
-just be omitted — permission analysis still works fully without it.
+Update this line and redeploy if you ever move the backend elsewhere.
 
 ## Free tier limits to keep in mind
-- **VirusTotal free API**: 4 requests/min, 500/day — fine for this use case
-  since we only look up hashes (not full re-uploads)
-- **Render free web service**: sleeps when idle, 750 hrs/month included
-- **Vercel/Netlify free**: generous bandwidth for static sites, no practical
-  limit for this project
+- **VirusTotal free API**: 4 requests/min, 500/day. The hash cache means
+  repeat scans of the same APK (common — the same forwarded file gets
+  checked by many people) don't call VirusTotal again, which stretches this
+  quota a long way.
+- **Render free web service**: sleeps when idle, 750 hrs/month included.
+- **Vercel free tier**: generous bandwidth for static sites, no practical
+  limit for this project.
 
-## Extending it later
-- Cache VirusTotal results by hash in a small database (Supabase free tier)
-  so repeat lookups of the same known-bad APK don't burn your VT quota
-- Add a "report this APK" button so users can flag files for you to review
-- Add rate limiting on `/analyze` to prevent abuse of your VT quota
+## Known limitations
+- Static analysis only — the APK is never installed or executed, which is
+  safer but means behavior that only shows up at runtime (e.g. code that
+  decrypts and loads a malicious payload after install) can be missed.
+- A clean "Likely Safe" result means no red flags were found by these
+  specific checks — it is not a guarantee of safety. Always prefer official
+  app stores when possible.
+- VirusTotal detection counts can shift over time as engines rescan files —
+  a small mismatch between two scans of the same file a few days apart is
+  normal, not a bug.
+
+## Roadmap / ideas for contributors
+- Rate limiting on `/analyze` to prevent abuse of the shared VirusTotal quota
+- Move the cache from a local JSON file to a small hosted database (e.g.
+  Supabase free tier) if traffic grows enough that a single Render instance's
+  disk becomes a bottleneck
+- "Report this APK" button so users can flag files for manual review
+- Surface *which* VirusTotal engines flagged a file, not just the count
