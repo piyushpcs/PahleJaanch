@@ -10,7 +10,12 @@ Flow:
    NOT count against the daily upload quota as heavily as a full upload/scan).
 4. Merge both results into one response.
 
-
+Env vars:
+  VT_API_KEY - optional. If unset, VirusTotal step is skipped gracefully.
+               Set this via a local .env file for development, or via your
+               hosting platform's environment variable settings in production
+               (e.g. Render's dashboard). Never commit the actual key —
+               .env is gitignored for exactly this reason.
 """
 
 import os
@@ -18,10 +23,15 @@ import tempfile
 import shutil
 import json
 import time
+import sqlite3
 from pathlib import Path
+from contextlib import contextmanager
 
-from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi import FastAPI, UploadFile, File, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi.util import get_remote_address
+from slowapi.errors import RateLimitExceeded
 import httpx
 from dotenv import load_dotenv
 
@@ -36,47 +46,82 @@ MAX_FILE_SIZE_MB = 50
 VT_API_KEY = os.environ.get("VT_API_KEY", "")
 VT_HASH_URL = "https://www.virustotal.com/api/v3/files/{sha256}"
 
-# Simple on-disk cache keyed by SHA-256, so repeat scans of the same APK
-# (very common — the same forwarded WhatsApp APK gets checked by many people)
-# don't burn VirusTotal's free-tier quota or re-parse the file needlessly.
-# For a low-traffic public tool a JSON file is plenty; swap for Redis/Postgres
-# if this scales up.
-CACHE_PATH = Path(os.environ.get("CACHE_PATH", "cache.json"))
+# ---------------------------------------------------------------------------
+# Cache — SQLite instead of a single JSON file.
+#
+# A JSON file re-written on every request has a real race condition: if two
+# people scan different APKs at nearly the same moment, both requests read
+# the file, both hold it in memory, and whichever writes last silently
+# discards the other's entry. SQLite handles concurrent access safely and
+# is still a single local file — no external database, no extra cost, works
+# fine on Render's free tier.
+# ---------------------------------------------------------------------------
+DB_PATH = os.environ.get("CACHE_DB_PATH", "cache.db")
 CACHE_TTL_SECONDS = 60 * 60 * 24 * 7  # 1 week — VT verdicts don't change fast
 
 
-def _load_cache() -> dict:
-    if not CACHE_PATH.exists():
-        return {}
+@contextmanager
+def _db():
+    conn = sqlite3.connect(DB_PATH, timeout=10)
     try:
-        return json.loads(CACHE_PATH.read_text())
-    except (json.JSONDecodeError, OSError):
-        return {}
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()
 
 
-def _save_cache(cache: dict):
-    try:
-        CACHE_PATH.write_text(json.dumps(cache))
-    except OSError:
-        pass  # cache is a nice-to-have, never fail the request over it
+def _init_db():
+    with _db() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS cache (
+                sha256 TEXT PRIMARY KEY,
+                cached_at REAL NOT NULL,
+                result TEXT NOT NULL
+            )
+            """
+        )
 
 
 def _cache_get(sha256: str):
-    cache = _load_cache()
-    entry = cache.get(sha256)
-    if not entry:
+    with _db() as conn:
+        row = conn.execute(
+            "SELECT cached_at, result FROM cache WHERE sha256 = ?", (sha256,)
+        ).fetchone()
+    if not row:
         return None
-    if time.time() - entry.get("cached_at", 0) > CACHE_TTL_SECONDS:
+    cached_at, result_json = row
+    if time.time() - cached_at > CACHE_TTL_SECONDS:
         return None
-    return entry.get("result")
+    try:
+        return json.loads(result_json)
+    except json.JSONDecodeError:
+        return None
 
 
 def _cache_set(sha256: str, result: dict):
-    cache = _load_cache()
-    cache[sha256] = {"cached_at": time.time(), "result": result}
-    _save_cache(cache)
+    try:
+        with _db() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO cache (sha256, cached_at, result) VALUES (?, ?, ?)",
+                (sha256, time.time(), json.dumps(result)),
+            )
+    except sqlite3.Error:
+        pass  # cache is a nice-to-have, never fail the request over it
+
+
+_init_db()
+
+# ---------------------------------------------------------------------------
+# Rate limiting — protects the shared VirusTotal quota (500/day free tier)
+# from being burned by one script hammering the endpoint. Keyed by IP,
+# in-process (no Redis needed) — fine for a single free-tier instance.
+# ---------------------------------------------------------------------------
+limiter = Limiter(key_func=get_remote_address)
 
 app = FastAPI(title="PahleJaanch API")
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 app.add_middleware(
     CORSMiddleware,
@@ -119,7 +164,8 @@ async def _vt_lookup(sha256: str):
 
 
 @app.post("/analyze")
-async def analyze(file: UploadFile = File(...)):
+@limiter.limit("10/minute")
+async def analyze(request: Request, file: UploadFile = File(...)):
     if not file.filename.lower().endswith(".apk"):
         raise HTTPException(400, "Please upload a .apk file")
 
