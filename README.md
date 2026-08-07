@@ -83,7 +83,7 @@ this way.
 
 `backend/.env.example` is committed as a template so anyone cloning the repo
 knows what to set, without ever exposing a real key.
-
+<!--
 ## How it's deployed (free tier, for reference / redeploying)
 
 **Backend — Render**
@@ -108,7 +108,7 @@ The frontend's backend URL is hardcoded in `frontend/index.html`:
 <script>window.PAHLEJAANCH_API = "https://pahlejaanch.onrender.com";</script>
 ```
 Update this line and redeploy if you ever move the backend elsewhere.
-
+-->
 ## Free tier limits to keep in mind
 - **VirusTotal free API**: 4 requests/min, 500/day. The hash cache means
   repeat scans of the same APK (common — the same forwarded file gets
