@@ -19,6 +19,7 @@ Env vars:
 """
 
 import os
+import re
 import tempfile
 import shutil
 import json
@@ -134,6 +135,29 @@ app.add_middleware(
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
+
+@app.get("/report/{sha256}")
+def get_report(sha256: str):
+    """
+    Serves a previously-cached scan result by hash, so a report can be
+    shared via a link (e.g. ?hash=...) without re-uploading the file.
+    Only ever returns something for files that have actually been scanned
+    before — this is not a way to look up arbitrary hashes against VT.
+    """
+    sha256 = sha256.lower().strip()
+    if not re.fullmatch(r"[a-f0-9]{64}", sha256):
+        raise HTTPException(400, "Not a valid SHA-256 hash")
+
+    cached = _cache_get(sha256)
+    if cached is None:
+        raise HTTPException(
+            404,
+            "No report found for this hash — it may have expired from the "
+            "cache, or was never scanned. Upload the APK again to check it.",
+        )
+    cached["from_cache"] = True
+    return cached
 
 
 async def _vt_lookup(sha256: str):
