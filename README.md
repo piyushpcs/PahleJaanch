@@ -102,7 +102,6 @@ takes 30-60s to wake up. Fine for a low-traffic public tool.
 2. Framework Preset: Other (it's plain HTML, no framework)
 3. Root Directory: `frontend`
 4. Deploy — no build command needed
-
 The frontend's backend URL is hardcoded in `frontend/index.html`:
 ```html
 <script>window.PAHLEJAANCH_API = "https://pahlejaanch.onrender.com";</script>
